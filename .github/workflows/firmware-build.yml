@@ -1,5 +1,9 @@
-# Builds the firmware on every push/PR (verification only), and additionally attaches the built
-# firmware.bin/firmware.elf to a GitHub Release as release assets when one is published.
+# Builds the firmware on a version-tag push (vMAJOR.MINOR.PATCH) and publishes it as a GitHub
+# Release with the binaries attached. Kept in step with .forgejo/workflows/build.yml, which builds
+# the same tag on Forgejo (after the pull mirror syncs it): same trigger, same version stamp, same
+# file names (bshmieink-<env>-<tag>.bin/.elf), so a given tag produces the same firmware on both.
+# No builds on branch pushes or PRs (changed 2026-12-02): an untagged build only ever reported
+# "0.1.0-dev (<date>)", which can't be told apart on a device.
 #
 # No PlatformIO GitHub Action has been used/vetted anywhere in this project's infrastructure before
 # this workflow - a plain `pip install platformio && pio run` is used instead of the official
@@ -9,20 +13,20 @@
 
 on:
   push:
-    branches: [main]
-  pull_request:
-  release:
-    types: [published]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    # Needed for the "Attach firmware to the published release" step below - this repo's default
-    # GITHUB_TOKEN permissions are read-only, so softprops/action-gh-release's release-asset upload
-    # otherwise fails with "Resource not accessible by integration" (observed on the v0.1.1 release
-    # run, https://github.com/jelinj8/firmware-BSHMIEinkDevice/actions).
+    # Needed to create the release and upload its assets - this repo's default GITHUB_TOKEN
+    # permissions are read-only, so softprops/action-gh-release otherwise fails with "Resource not
+    # accessible by integration" (observed on the v0.1.1 release run).
     permissions:
       contents: write
+    strategy:
+      matrix:
+        # One entry per real device [env:...] in platformio.ini - same list as the Forgejo workflow.
+        env: [esp32-s3-crowpanel]
     steps:
       - uses: actions/checkout@v4
 
@@ -41,21 +45,36 @@ jobs:
       - name: Install PlatformIO
         run: pip install --upgrade platformio
 
-      - name: Build firmware (esp32-s3-crowpanel)
-        run: pio run -e esp32-s3-crowpanel
+      - name: Stamp release version into kFirmwareVersion (workflow-local patch, not committed)
+        run: |
+          TAG="${{ github.ref_name }}"
+          # Same substitution as .forgejo/workflows/build.yml: kFirmwareVersion's RHS is several
+          # adjacent literals plus __DATE__/__TIME__, so everything between "= " and ";" is replaced.
+          sed -i -E 's/^(constexpr char kFirmwareVersion\[\] = ).*;$/\1"'"${TAG}"' (" __DATE__ " " __TIME__ ")";/' src/main.cpp
+          # Fail rather than silently ship an unstamped "0.1.0-dev" build if the line ever changes.
+          grep -n "kFirmwareVersion\[\] = \"${TAG} (\"" src/main.cpp
+
+      - name: Build firmware
+        run: pio run -e ${{ matrix.env }}
+
+      - name: Package build outputs
+        run: |
+          TAG="${{ github.ref_name }}"
+          ENV="${{ matrix.env }}"
+          cp ".pio/build/${ENV}/firmware.bin" "bshmieink-${ENV}-${TAG}.bin"
+          cp ".pio/build/${ENV}/firmware.elf" "bshmieink-${ENV}-${TAG}.elf"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: firmware-esp32-s3-crowpanel
+          name: bshmieink-${{ matrix.env }}-${{ github.ref_name }}
           path: |
-            .pio/build/esp32-s3-crowpanel/firmware.bin
-            .pio/build/esp32-s3-crowpanel/firmware.elf
+            bshmieink-${{ matrix.env }}-${{ github.ref_name }}.bin
+            bshmieink-${{ matrix.env }}-${{ github.ref_name }}.elf
 
-      - name: Attach firmware to the published release
-        if: github.event_name == 'release'
+      - name: Publish GitHub Release with the binaries
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            .pio/build/esp32-s3-crowpanel/firmware.bin
-            .pio/build/esp32-s3-crowpanel/firmware.elf
+            bshmieink-${{ matrix.env }}-${{ github.ref_name }}.bin
+            bshmieink-${{ matrix.env }}-${{ github.ref_name }}.elf
