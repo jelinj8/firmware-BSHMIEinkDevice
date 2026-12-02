@@ -534,11 +534,15 @@ void startWifiOrPowerOff(const std::string& ssid, const std::string& password, c
 	WiFi.setHostname(deviceName().c_str());
 	bool modeOk = WiFi.mode(WIFI_STA);
 	// After mode(WIFI_STA) (see above), before begin(). All-zero addresses switch an earlier static
-	// setup of this same boot back to DHCP.
+	// setup of this same boot back to DHCP. Spelled as an explicit 0.0.0.0, NOT INADDR_NONE: once
+	// <lwip/sockets.h> is included (TCP keepalive, enableTcpKeepAlive()), lwIP's INADDR_NONE macro
+	// (255.255.255.255) replaces Arduino's IPAddress INADDR_NONE (0.0.0.0), and this call configured
+	// a static 255.255.255.255 instead of DHCP - seen 2026-12-02 on v0.1.2 (no IP, rolled back).
+	const IPAddress kDhcp(0, 0, 0, 0);
 	bool ipOk = ipConfig.isStatic()
 			? WiFi.config(toIpAddress(ipConfig.ip), toIpAddress(ipConfig.gateway), toIpAddress(ipConfig.mask),
 					toIpAddress(ipConfig.dns))
-			: WiFi.config(INADDR_NONE, INADDR_NONE, INADDR_NONE);
+			: WiFi.config(kDhcp, kDhcp, kDhcp);
 	wl_status_t begun = WiFi.begin(ssid.c_str(), password.c_str());
 	if (!gFramedMode) {
 		Serial.printf("\nWiFi: mode(STA) -> %s, %s -> %s, begin() -> status %d\n", modeOk ? "ok" : "FAILED",
