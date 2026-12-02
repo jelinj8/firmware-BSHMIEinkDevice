@@ -49,6 +49,7 @@
 #include <esp_sleep.h>
 #include <esp_system.h>
 #include <driver/uart.h>
+#include <lwip/sockets.h>
 #include <mbedtls/md5.h>
 #include <mbedtls/sha256.h>
 #include <gdey/GxEPD2_420_GDEY042T81.h>
@@ -183,8 +184,8 @@ bool gBleEnabled = true;
 // doc/PROTOCOL.md §5.3: the access level each transport's current connection has been granted,
 // reset to kNone whenever that transport's connection is (re-)established - see each reset site's
 // own comment (pollTcp(), BleServerCallbacks below, setup()) for why each one is the right point.
-// There is only ever one live client per transport kind in this codebase (pollTcp() rejects a
-// second TCP client outright; BLE/Serial are singletons), so one global per transport kind is
+// There is only ever one live client per transport kind in this codebase (a new TCP client replaces
+// the previous one in pollTcp(); BLE/Serial are singletons), so one global per transport kind is
 // sufficient - declared here, ahead of BleServerCallbacks, since it needs gBleAuthLevel below.
 uint8_t gTcpAuthLevel = authLevel::kNone;
 uint8_t gBleAuthLevel = authLevel::kNone;
@@ -3709,9 +3710,29 @@ void tryPlayInitMacro() {
 	gMacroPlayer.start(std::move(entries));
 }
 
-// Accepts at most one active TCP client at a time, matching the protocol's single-logical-
-// connection model (doc/PROTOCOL.md §3.2) - an additional connection attempt while one is active
-// is rejected outright rather than queued.
+// doc/PROTOCOL.md §3.2: lwIP TCP keepalive on the accepted socket, so a client that vanished
+// without closing (host rebooted, client dropped a session it thought dead, Wi-Fi gap) is detected
+// by the device itself and the connection is torn down: 60 s idle, then up to 6 probes 20 s apart
+// (~3 min). Generous on purpose - the board sits in Wi-Fi power save, where single packets
+// routinely take seconds. Best effort: a failed setsockopt just leaves keepalive off.
+void enableTcpKeepAlive(WiFiClient& client) {
+	const int fd = client.fd();
+	if (fd < 0) {
+		return;
+	}
+	int on = 1, idleSec = 60, intervalSec = 20, count = 6;
+	setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
+	setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idleSec, sizeof(idleSec));
+	setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intervalSec, sizeof(intervalSec));
+	setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count));
+}
+
+// Keeps at most one active TCP client, matching the protocol's single-logical-connection model
+// (doc/PROTOCOL.md §3.2). A new connection REPLACES the current one (last connection wins): the
+// device can't tell a live client from a half-open session whose peer is gone, and rejecting new
+// connections then locked the real client out until the device next sent something (seen
+// 2026-12-02: ~3 h without buttons or drawing). Replacing is handled exactly like a disconnect
+// followed by a fresh connect - transport and its partial-frame state dropped, access relocked.
 void pollTcp() {
 	startTcpServerIfNeeded();  // picks up a live SET_WIFI_CONFIG/SET_WIFI_ENABLED reconnect
 	updateDeviceIpVariable();
@@ -3721,16 +3742,17 @@ void pollTcp() {
 
 	WiFiClient incoming = gTcpServer->available();
 	if (incoming) {
-		if (gTcpClient && gTcpClient.connected()) {
-			incoming.stop();
-		} else {
-			gTcpClient = incoming;
-			gTcpAuthLevel = authLevel::kNone;	// doc/PROTOCOL.md §5.3 - a new connection always relocks
-			gTcpTransport.reset(new StreamFrameTransport(gTcpClient));
-			gTcpTransport->setHandler([](const Frame& f) {
-				dispatchAndMaybeRecord(*gTcpTransport, activeTransport::kTcp, f, gTcpAuthLevel);
-			});
+		if (gTcpClient) {
+			gTcpTransport.reset();
+			gTcpClient.stop();
 		}
+		enableTcpKeepAlive(incoming);
+		gTcpClient = incoming;
+		gTcpAuthLevel = authLevel::kNone;	// doc/PROTOCOL.md §5.3 - a new connection always relocks
+		gTcpTransport.reset(new StreamFrameTransport(gTcpClient));
+		gTcpTransport->setHandler([](const Frame& f) {
+			dispatchAndMaybeRecord(*gTcpTransport, activeTransport::kTcp, f, gTcpAuthLevel);
+		});
 	}
 
 	if (gTcpTransport) {

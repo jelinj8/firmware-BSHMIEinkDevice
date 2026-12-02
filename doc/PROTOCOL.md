@@ -152,6 +152,20 @@ Serial, which have no per-write size ceiling.
 No separate chunking layer — `PAYLOAD_LEN` in the Logical Frame header is already a length prefix
 on the reliable, ordered TCP stream.
 
+**One client, last connection wins.** The device serves one TCP client at a time. A new connection
+**replaces** the current one: the old socket is closed, its partial-frame state dropped, and the new
+connection starts unauthenticated (§5.3) — exactly as if the old client had disconnected first.
+(Earlier firmware rejected new connections while one was open; a half-open session whose client
+was gone then kept the device unreachable until the device itself next sent something.) A client
+that holds a long-lived session therefore has to expect being displaced by another tool, and two
+clients that both reconnect automatically will keep displacing each other — coordinate them (e.g.
+the host service's `POST /release`) instead.
+
+**Keepalive.** The device enables TCP keepalive on the accepted socket (idle 60 s, up to 6 probes
+20 s apart), so a client that disappeared without closing is dropped after ~3 min of silence even
+if the device has nothing to send. Clients should use comparably generous timeouts of their own:
+the device's Wi-Fi power save can delay single packets by several seconds.
+
 ### 3.3 Serial (UART) framing
 
 Same treatment as TCP: no separate chunking layer. UART is full-duplex, so — unlike BLE — no
