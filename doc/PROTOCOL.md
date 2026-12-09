@@ -1797,6 +1797,20 @@ filesystem name-length limits — these lookups are hardcoded to `VOLUME=PSRAM`,
 IP address as plain text, empty while not connected - rewritten whenever it changes, so any macro
 can show it via `DRAW_TEXT`'s `FLAGS.TEXT_IS_PATH` (§12.6) with `TEXT="R:/device_ip.txt"`.
 
+**Boot info variable**: `/boot_info.txt` (`VOLUME=PSRAM`) holds why the current boot happened, as
+plain text, written once at boot: `power-on`, `external-pin`, `software`, `panic`,
+`interrupt-watchdog`, `task-watchdog`, `other-watchdog`, `deep-sleep`, `brownout`, `sdio` or
+`unknown`. A restart by the device's own Wi-Fi watchdog reads `software wifi-watchdog`. Unlike
+`LAST_WAKE_REASON` (§17.2), it tells a power problem (`brownout`) from a hang (`task-watchdog`).
+
+**Self-recovery watchdogs** (firmware, no protocol change): `loop()` is under the ESP-IDF task
+watchdog with a 120 s timeout, which resets the chip if the main loop stops running. While Wi-Fi
+is in STA mode (enabled and configured) but not connected, the device forces a reconnect every
+2 minutes and restarts after 10 minutes. A restart also drops a "this boot only"
+`SET_WIFI_CONFIG` (§13.2) that never connected, so the device falls back to the persisted
+configuration. Added after panels on multi-outlet USB-C PD chargers went off the network for days
+when the charger renegotiated power for another device.
+
 **Fallback + "last trigger" variable**: a fixed `/on_any_event.macro` is checked on every eligible
 event too, regardless of whether a specific macro above also matches. If it exists,
 `/trigger_id.txt` (also `VOLUME=PSRAM`) is overwritten with the plain-text path of the specific

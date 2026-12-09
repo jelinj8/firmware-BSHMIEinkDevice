@@ -48,6 +48,7 @@
 #include <esp_partition.h>
 #include <esp_sleep.h>
 #include <esp_system.h>
+#include <esp_task_wdt.h>
 #include <driver/uart.h>
 #include <lwip/sockets.h>
 #include <mbedtls/md5.h>
@@ -103,6 +104,24 @@ constexpr unsigned long kWifiConnectTimeoutMs = 15000;
 constexpr unsigned long kOtaConfirmTimeoutMs = 5 * 60 * 1000;	// §16.4 auto-rollback safety net
 constexpr uint16_t kBlePreferredMtu = 247;	 // doc/PROTOCOL.md §3.1 - NimBLE-Arduino's usual practical ceiling
 constexpr uint32_t kBleStreamBufSize = 1024;  // NimBLEStreamServer's own default; fine for now, see §3.1
+
+// Self-recovery (2026-12-09). Seen on real hardware: a multi-outlet USB-C PD charger renegotiates
+// power on every outlet when another device is plugged into it, briefly dipping the supply. Panels
+// on such chargers dropped off the network and stayed off for days, until power-cycled by hand.
+// The dip is too short or too shallow for the brownout detector to reset the chip, so nothing
+// recovered on its own. Two watchdogs now turn such a wedged state into a reboot:
+// - kLoopWatchdogTimeoutS: the task watchdog resets the chip if loop() stops running this long.
+//   It is far above anything a handler legitimately blocks for (OTA flash write, full refresh).
+// - kWifiReconnectAfterMs / kWifiRestartAfterMs (checkWifiWatchdog()): while the radio should be
+//   connected (STA mode) but isn't, force a reconnect every few minutes, and reboot if that still
+//   hasn't helped. A reboot also drops a "this boot only" SET_WIFI_CONFIG that never connected.
+constexpr uint32_t kLoopWatchdogTimeoutS = 120;
+constexpr unsigned long kWifiReconnectAfterMs = 2 * 60 * 1000;
+constexpr unsigned long kWifiRestartAfterMs = 10 * 60 * 1000;
+// Survives a software restart (not a power loss), so the next boot can tell that the Wi-Fi
+// watchdog caused it - esp_reset_reason() only says ESP_RST_SW.
+constexpr uint32_t kRestartByWifiWatchdog = 0x57494649;  // "WIFI"
+RTC_NOINIT_ATTR uint32_t gRestartMarker;
 
 StreamFrameTransport gSerialTransport(Serial);
 
@@ -1411,6 +1430,10 @@ void handleSetPowerMode(const CommandContext& ctx) {
 	stopTcpServerAndClient();
 	WiFi.mode(WIFI_OFF);  // unconditionally suspended regardless of the persisted SET_WIFI_ENABLED
 						   // state (§17) - restored below from that same persisted state on wake
+	// The loop watchdog must not count time spent asleep: LOW_POWER can last indefinitely (until
+	// UART/BLE activity). Unsubscribed for the sleep, resubscribed right after waking. HARD_SLEEP
+	// above never returns, so it needs nothing.
+	esp_task_wdt_delete(nullptr);
 	// uart_set_wakeup_threshold() is required, not optional (confirmed on real hardware:
 	// esp_sleep_enable_uart_wakeup() alone never actually woke the chip) - light-sleep UART wake
 	// works by counting RX-pin positive edges against this threshold, and the default threshold
@@ -1435,6 +1458,7 @@ void handleSetPowerMode(const CommandContext& ctx) {
 	gStorageManager.powerDownSd();
 
 	esp_light_sleep_start();
+	esp_task_wdt_add(nullptr);
 
 	// Resumed. esp_sleep_get_wakeup_cause() now reflects whatever source pulled us out of light
 	// sleep - map it the same way computeBootWakeReason() does for a HARD_SLEEP reboot, below.
@@ -3769,6 +3793,66 @@ void pollTcp() {
 	}
 }
 
+// Wi-Fi watchdog (see kWifiReconnectAfterMs). Called every loop(). Only acts while the radio is in
+// STA mode, i.e. supposed to be connected: SET_WIFI_ENABLED(0), missing credentials and LOW_POWER
+// all switch it to WIFI_OFF. Arduino's own auto-reconnect keeps retrying on its own; this is the
+// backstop for when that has silently stopped working.
+void checkWifiWatchdog() {
+	static bool down = false;
+	static unsigned long downSince = 0;
+	static unsigned long lastKick = 0;
+	bool wanted = (WiFi.getMode() & WIFI_MODE_STA) != 0;
+	if (!wanted || WiFi.status() == WL_CONNECTED) {
+		down = false;
+		return;
+	}
+	unsigned long now = millis();
+	if (!down) {
+		down = true;
+		downSince = now;
+		lastKick = now;
+		return;
+	}
+	if (now - downSince >= kWifiRestartAfterMs) {
+		gRestartMarker = kRestartByWifiWatchdog;
+		ESP.restart();
+	}
+	if (now - lastKick >= kWifiReconnectAfterMs) {
+		lastKick = now;
+		WiFi.reconnect();
+	}
+}
+
+const char* resetReasonName(esp_reset_reason_t r) {
+	switch (r) {
+		case ESP_RST_POWERON: return "power-on";
+		case ESP_RST_EXT: return "external-pin";
+		case ESP_RST_SW: return "software";
+		case ESP_RST_PANIC: return "panic";
+		case ESP_RST_INT_WDT: return "interrupt-watchdog";
+		case ESP_RST_TASK_WDT: return "task-watchdog";
+		case ESP_RST_WDT: return "other-watchdog";
+		case ESP_RST_DEEPSLEEP: return "deep-sleep";
+		case ESP_RST_BROWNOUT: return "brownout";
+		case ESP_RST_SDIO: return "sdio";
+		default: return "unknown";
+	}
+}
+
+// "/boot_info.txt" on VOLUME=PSRAM, like /device_ip.txt: why this boot happened, e.g. "brownout",
+// "task-watchdog", or "software wifi-watchdog" for a checkWifiWatchdog() restart. Readable with
+// FILE_DOWNLOAD_REQUEST - lets a client tell a power problem from a hang after the fact. Also
+// printed in the plain-text boot log.
+void writeBootInfo() {
+	std::string info = resetReasonName(esp_reset_reason());
+	if (esp_reset_reason() == ESP_RST_SW && gRestartMarker == kRestartByWifiWatchdog) {
+		info += " wifi-watchdog";
+	}
+	gRestartMarker = 0;
+	Serial.printf("Boot: reset reason %s\n", info.c_str());
+	gStorageManager.upload(volume::kPsram, "/boot_info.txt", reinterpret_cast<const uint8_t*>(info.data()), info.size());
+}
+
 // doc/PROTOCOL.md §17.2 LAST_WAKE_REASON: called once, early in setup(), to classify how this boot
 // happened. esp_sleep_get_wakeup_cause() alone only distinguishes *why* a genuine deep-sleep exit
 // occurred (timer vs EXT1 button) - it doesn't tell you whether this was a deep-sleep exit at all,
@@ -3824,6 +3908,7 @@ void setup() {
 	gAdminPin = gPrefs.getString(kPrefKeyAdminPin, "").c_str();
 	gSerialAuthLevel = authLevel::kNone;  // doc/PROTOCOL.md §5.3 - every boot starts fully relocked
 	gStorageManager.begin();
+	writeBootInfo();
 	loadSdConfigLayer();  // before anything that might call deviceName() and reads the SD card
 	selfTest();
 	displaySelfTest();
@@ -3904,9 +3989,17 @@ void setup() {
 			[](const Frame& f) { dispatchAndMaybeRecord(gBleTransport, activeTransport::kBle, f, gBleAuthLevel); });
 
 	tryPlayInitMacro();  // chains the regular boot macro right after its own entries - see its own doc
+
+	// Loop watchdog (see kLoopWatchdogTimeoutS). Subscribed only now: the blocking boot Wi-Fi
+	// connect above can take kWifiConnectTimeoutMs. esp_task_wdt_init() reconfigures the watchdog
+	// the core already started (it also watches the idle task, which only gets a longer timeout).
+	esp_task_wdt_init(kLoopWatchdogTimeoutS, /*panic=*/true);
+	esp_task_wdt_add(nullptr);
 }
 
 void loop() {
+	esp_task_wdt_reset();
+	checkWifiWatchdog();
 	gSerialTransport.poll();
 	pollTcp();
 	gBleTransport.poll();
